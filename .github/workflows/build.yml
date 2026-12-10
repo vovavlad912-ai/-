@@ -1,0 +1,576 @@
+# Комета VPN: сборка APK на GitHub.
+# Этот файл должен лежать в репозитории по пути .github/workflows/build.yml
+name: Kometa APK
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v5
+        with:
+          gradle-version: '8.9'
+
+      - name: Настройки проекта
+        run: |
+          set -euo pipefail
+          mkdir -p "$(dirname settings.gradle)"
+          cat > settings.gradle <<'KOMETA_EOF'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = 'KometaVPN'
+          include ':app'
+          KOMETA_EOF
+          mkdir -p "$(dirname app/build.gradle)"
+          cat > app/build.gradle <<'KOMETA_EOF'
+          plugins { id 'com.android.application' version '8.7.3' }
+
+          android {
+              namespace 'app.kometa.vpn'
+              compileSdk 35
+              defaultConfig {
+                  applicationId 'app.kometa.vpn'
+                  minSdk 26
+                  targetSdk 33
+                  versionCode 1
+                  versionName '1.0'
+              }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+              packaging {
+                  jniLibs {
+                      useLegacyPackaging = true
+                      keepDebugSymbols += '**/libsslocal.so'
+                  }
+              }
+              lint {
+                  abortOnError false
+                  checkReleaseBuilds false
+              }
+          }
+          KOMETA_EOF
+          mkdir -p "$(dirname app/src/main/AndroidManifest.xml)"
+          cat > app/src/main/AndroidManifest.xml <<'KOMETA_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <application
+                  android:allowBackup="false"
+                  android:icon="@drawable/icon"
+                  android:label="Комета VPN"
+                  android:theme="@android:style/Theme.Material.Light.NoActionBar">
+                  <activity
+                      android:name=".MainActivity"
+                      android:configChanges="orientation|screenSize|uiMode|keyboardHidden"
+                      android:exported="true"
+                      android:windowSoftInputMode="adjustResize">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <service
+                      android:name=".KometaService"
+                      android:exported="false"
+                      android:permission="android.permission.BIND_VPN_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.net.VpnService" />
+                      </intent-filter>
+                  </service>
+              </application>
+          </manifest>
+          KOMETA_EOF
+          mkdir -p "$(dirname app/src/main/res/drawable/icon.xml)"
+          cat > app/src/main/res/drawable/icon.xml <<'KOMETA_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="48dp"
+              android:height="48dp"
+              android:viewportWidth="24"
+              android:viewportHeight="24">
+              <path android:fillColor="#6750A4" android:pathData="M0,0h24v24h-24z" />
+              <path android:fillColor="#FFFFFF" android:pathData="M15,5a4,4 0,1 1,-0.1 0z" />
+              <path android:strokeColor="#FFFFFF" android:strokeWidth="1.8" android:strokeLineCap="round" android:pathData="M10.5,10L4,16.5M13,13.5L8,19.5M9.5,7.5L5,10.5" />
+          </vector>
+          KOMETA_EOF
+
+      - name: Код приложения
+        run: |
+          set -euo pipefail
+          mkdir -p "$(dirname app/src/main/java/hev/htproxy/TProxyService.java)"
+          cat > app/src/main/java/hev/htproxy/TProxyService.java <<'KOMETA_EOF'
+          package hev.htproxy;
+
+          /** Мост к библиотеке hev-socks5-tunnel. Имя пакета и класса менять нельзя. */
+          public final class TProxyService {
+              static {
+                  System.loadLibrary("hev-socks5-tunnel");
+              }
+
+              public static native void TProxyStartService(String configPath, int fd);
+
+              public static native void TProxyStopService();
+
+              public static native long[] TProxyGetStats();
+          }
+          KOMETA_EOF
+          mkdir -p "$(dirname app/src/main/java/app/kometa/vpn/KometaService.java)"
+          cat > app/src/main/java/app/kometa/vpn/KometaService.java <<'KOMETA_EOF'
+          package app.kometa.vpn;
+
+          import android.app.Notification;
+          import android.app.NotificationChannel;
+          import android.app.NotificationManager;
+          import android.app.PendingIntent;
+          import android.content.Intent;
+          import android.net.VpnService;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.os.ParcelFileDescriptor;
+
+          import java.io.File;
+          import java.io.IOException;
+          import java.net.HttpURLConnection;
+          import java.net.InetSocketAddress;
+          import java.net.Proxy;
+          import java.net.URL;
+          import java.nio.charset.StandardCharsets;
+          import java.nio.file.Files;
+
+          import hev.htproxy.TProxyService;
+
+          public class KometaService extends VpnService {
+              static volatile boolean running = false;
+              static volatile String region = "";
+              static volatile String status = "VPN выключен";
+
+              private final Handler main = new Handler(Looper.getMainLooper());
+              private ParcelFileDescriptor tun;
+              private volatile Process proxy;
+              private volatile int generation;
+
+              @Override
+              public int onStartCommand(Intent intent, int flags, int startId) {
+                  if (intent == null || "stop".equals(intent.getAction())) {
+                      shutdown("VPN выключен");
+                      return START_NOT_STICKY;
+                  }
+                  try {
+                      startForeground(1, notification());
+                      stopProxy();
+                      region = intent.getStringExtra("region");
+                      status = "Проверка сервера…";
+                      startProxy(intent.getStringExtra("server"), intent.getStringExtra("password"));
+                      startTunnel();
+                      running = true;
+                      check(++generation);
+                  } catch (Exception | LinkageError e) {
+                      shutdown("Ошибка запуска: " + e.getMessage());
+                  }
+                  return START_NOT_STICKY;
+              }
+
+              private void startProxy(String server, String password) throws IOException {
+                  String binary = getApplicationInfo().nativeLibraryDir + "/libsslocal.so";
+                  ProcessBuilder builder = new ProcessBuilder(binary,
+                          "-b", "127.0.0.1:1080",
+                          "-s", server,
+                          "-m", "chacha20-ietf-poly1305",
+                          "-k", password,
+                          "-U");
+                  builder.redirectErrorStream(true);
+                  builder.redirectOutput(new File("/dev/null"));
+                  final Process started = builder.start();
+                  proxy = started;
+                  new Thread(() -> {
+                      try {
+                          started.waitFor();
+                      } catch (InterruptedException e) {
+                          return;
+                      }
+                      main.post(() -> {
+                          if (proxy == started) {
+                              shutdown("VPN-клиент остановился. Проверьте настройки сервера.");
+                          }
+                      });
+                  }).start();
+              }
+
+              private void startTunnel() throws Exception {
+                  if (tun != null) {
+                      return;
+                  }
+                  tun = new Builder()
+                          .setSession("Комета VPN")
+                          .setMtu(8500)
+                          .addAddress("198.18.0.1", 32)
+                          .addAddress("fc00::1", 128)
+                          .addRoute("0.0.0.0", 0)
+                          .addRoute("::", 0)
+                          .addDnsServer("1.1.1.1")
+                          .addDisallowedApplication(getPackageName())
+                          .setBlocking(false)
+                          .establish();
+                  if (tun == null) {
+                      throw new IllegalStateException("нет разрешения на VPN");
+                  }
+                  File config = new File(getFilesDir(), "tunnel.yml");
+                  String text = "tunnel:\n  mtu: 8500\n"
+                          + "socks5:\n  address: 127.0.0.1\n  port: 1080\n  udp: 'udp'\n";
+                  Files.write(config.toPath(), text.getBytes(StandardCharsets.UTF_8));
+                  TProxyService.TProxyStartService(config.getAbsolutePath(), tun.getFd());
+              }
+
+              private void check(final int current) {
+                  new Thread(() -> {
+                      String result;
+                      try {
+                          Thread.sleep(800);
+                          Proxy socks = new Proxy(Proxy.Type.SOCKS, new InetSocketAddress("127.0.0.1", 1080));
+                          HttpURLConnection c = (HttpURLConnection)
+                                  new URL("https://www.gstatic.com/generate_204").openConnection(socks);
+                          c.setConnectTimeout(8000);
+                          c.setReadTimeout(8000);
+                          long start = System.currentTimeMillis();
+                          int code = c.getResponseCode();
+                          c.disconnect();
+                          if (code != 204) {
+                              throw new IOException("HTTP " + code);
+                          }
+                          result = "VPN включён, " + (System.currentTimeMillis() - start) + " мс";
+                      } catch (Exception e) {
+                          result = "Сервер не отвечает. Проверьте адрес, порт и пароль.";
+                      }
+                      if (current == generation) {
+                          status = result;
+                      }
+                  }).start();
+              }
+
+              private void stopProxy() {
+                  Process old = proxy;
+                  proxy = null;
+                  if (old != null) {
+                      old.destroy();
+                      try {
+                          old.waitFor();
+                      } catch (InterruptedException e) {
+                          Thread.currentThread().interrupt();
+                      }
+                  }
+              }
+
+              private void closeAll() {
+                  generation++;
+                  stopProxy();
+                  if (tun != null) {
+                      TProxyService.TProxyStopService();
+                      try {
+                          tun.close();
+                      } catch (IOException ignored) {
+                      }
+                      tun = null;
+                  }
+                  running = false;
+              }
+
+              private void shutdown(String message) {
+                  closeAll();
+                  status = message;
+                  stopForeground(true);
+                  stopSelf();
+              }
+
+              private Notification notification() {
+                  NotificationManager manager = getSystemService(NotificationManager.class);
+                  manager.createNotificationChannel(
+                          new NotificationChannel("vpn", "VPN", NotificationManager.IMPORTANCE_LOW));
+                  PendingIntent open = PendingIntent.getActivity(this, 0,
+                          new Intent(this, MainActivity.class), PendingIntent.FLAG_IMMUTABLE);
+                  return new Notification.Builder(this, "vpn")
+                          .setSmallIcon(R.drawable.icon)
+                          .setContentTitle("Комета VPN")
+                          .setContentText("VPN работает")
+                          .setContentIntent(open)
+                          .build();
+              }
+
+              @Override
+              public void onRevoke() {
+                  shutdown("VPN отключён системой");
+              }
+
+              @Override
+              public void onDestroy() {
+                  closeAll();
+                  super.onDestroy();
+              }
+          }
+          KOMETA_EOF
+          mkdir -p "$(dirname app/src/main/java/app/kometa/vpn/MainActivity.java)"
+          cat > app/src/main/java/app/kometa/vpn/MainActivity.java <<'KOMETA_EOF'
+          package app.kometa.vpn;
+
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.net.VpnService;
+          import android.os.Bundle;
+          import android.webkit.JavascriptInterface;
+          import android.webkit.WebView;
+
+          import org.json.JSONException;
+          import org.json.JSONObject;
+
+          import java.net.InetSocketAddress;
+          import java.net.Socket;
+
+          public class MainActivity extends Activity {
+              private WebView web;
+              private Intent pending;
+
+              @Override
+              protected void onCreate(Bundle saved) {
+                  super.onCreate(saved);
+                  web = new WebView(this);
+                  web.getSettings().setJavaScriptEnabled(true);
+                  web.getSettings().setDomStorageEnabled(true);
+                  web.addJavascriptInterface(new Bridge(), "Kometa");
+                  web.loadUrl("file:///android_asset/index.html");
+                  setContentView(web);
+              }
+
+              @Override
+              protected void onActivityResult(int request, int result, Intent data) {
+                  super.onActivityResult(request, result, data);
+                  if (request == 1 && result == RESULT_OK && pending != null) {
+                      startForegroundService(pending);
+                  } else if (request == 1) {
+                      KometaService.status = "Вы не разрешили VPN";
+                  }
+              }
+
+              private class Bridge {
+                  @JavascriptInterface
+                  public void connect(String region, String server, String password) {
+                      runOnUiThread(() -> {
+                          pending = new Intent(MainActivity.this, KometaService.class)
+                                  .putExtra("region", region)
+                                  .putExtra("server", server)
+                                  .putExtra("password", password);
+                          Intent ask = VpnService.prepare(MainActivity.this);
+                          if (ask != null) {
+                              startActivityForResult(ask, 1);
+                          } else {
+                              startForegroundService(pending);
+                          }
+                      });
+                  }
+
+                  @JavascriptInterface
+                  public void disconnect() {
+                      runOnUiThread(() -> startService(
+                              new Intent(MainActivity.this, KometaService.class).setAction("stop")));
+                  }
+
+                  @JavascriptInterface
+                  public String state() {
+                      try {
+                          return new JSONObject()
+                                  .put("on", KometaService.running)
+                                  .put("region", KometaService.region)
+                                  .put("status", KometaService.status)
+                                  .toString();
+                      } catch (JSONException e) {
+                          return "{}";
+                      }
+                  }
+
+                  @JavascriptInterface
+                  public void ping(String region, String host, int port) {
+                      new Thread(() -> {
+                          long ms = -1;
+                          try (Socket socket = new Socket()) {
+                              long start = System.currentTimeMillis();
+                              socket.connect(new InetSocketAddress(host, port), 3000);
+                              ms = System.currentTimeMillis() - start;
+                          } catch (Exception ignored) {
+                          }
+                          String script = "pinged(" + JSONObject.quote(region) + "," + ms + ")";
+                          web.post(() -> web.evaluateJavascript(script, null));
+                      }).start();
+                  }
+              }
+          }
+          KOMETA_EOF
+
+      - name: Интерфейс
+        run: |
+          set -euo pipefail
+          mkdir -p "$(dirname app/src/main/assets/index.html)"
+          cat > app/src/main/assets/index.html <<'KOMETA_EOF'
+          <!doctype html>
+          <html lang="ru">
+          <head>
+          <meta charset="utf-8">
+          <meta name="viewport" content="width=device-width,initial-scale=1">
+          <title>Комета VPN</title>
+          <style>
+          :root{--bg:#fdf7ff;--on:#1d1b20;--card:#f3edf7;--pri:#6750a4;--onpri:#fff;--sel:#eaddff;--line:#79747e}
+          body.dark{--bg:#141218;--on:#e6e0e9;--card:#211f26;--pri:#d0bcff;--onpri:#381e72;--sel:#4f378b;--line:#938f99}
+          *{box-sizing:border-box}
+          body{margin:0;background:var(--bg);color:var(--on);font:16px Roboto,system-ui,sans-serif}
+          main{max-width:440px;margin:auto;padding:16px}
+          header{display:flex;align-items:center;gap:10px}
+          h1{font-size:22px;font-weight:500;flex:1;margin:0}
+          button{font:inherit;color:inherit;border:0;cursor:pointer}
+          .icon{width:48px;height:48px;border-radius:50%;background:var(--card);display:grid;place-items:center}
+          #power{display:grid;place-items:center;width:148px;height:148px;margin:28px auto 14px;border-radius:44px;background:var(--card);transition:.3s}
+          #power.on{background:var(--pri);color:var(--onpri);border-radius:50%}
+          #status{text-align:center;min-height:48px;margin:0 0 12px}
+          .region{display:flex;align-items:center;gap:14px;width:100%;padding:14px 16px;margin:8px 0;border-radius:20px;background:var(--card);text-align:left}
+          .region.sel{background:var(--sel)}
+          .region span{flex:1}
+          .edit{display:grid;place-items:center;width:36px;height:36px;border-radius:50%}
+          dialog{width:min(92vw,400px);border:0;border-radius:28px;padding:24px;background:var(--card);color:var(--on)}
+          dialog::backdrop{background:#0008}
+          dialog h2{font-size:22px;font-weight:400;margin:0 0 12px}
+          dialog button{margin-top:8px}
+          .region svg{border-radius:6px}
+          .tonal{display:flex;gap:8px;align-items:center;justify-content:center;width:100%;padding:12px;border-radius:99px;background:var(--sel)}
+          input{width:100%;margin:6px 0 10px;padding:12px;border:1px solid var(--line);border-radius:8px;background:transparent;color:inherit;font:inherit}
+          </style>
+          </head>
+          <body>
+          <main>
+          <header>
+           <svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="16" cy="8" r="4" fill="currentColor"/><path d="M11 9 3 17M13 13l-6 7M9 6 4 9"/></svg>
+           <h1>Комета VPN</h1>
+           <button class="icon" id="theme" aria-label="Сменить тему"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 3a9 9 0 0 1 0 18z" fill="currentColor"/></svg></button>
+          </header>
+          <button id="power" aria-label="Включить или выключить"><svg width="64" height="64" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 3v9M7 6.5a8 8 0 1 0 10 0"/></svg></button>
+          <p id="status">VPN выключен</p>
+          <div id="list"></div>
+          <button class="tonal" id="ping"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12h4l3-7 4 14 3-7h4"/></svg>Проверить пинг</button>
+          <dialog id="dlg">
+           <h2 id="dtitle"></h2>
+           <label>IP или домен сервера<input id="host" autocapitalize="off" autocomplete="off"></label>
+           <label>Порт<input id="port" inputmode="numeric"></label>
+           <label>Пароль<input id="pass" type="password"></label>
+           <button class="tonal" id="save">Сохранить</button>
+           <button class="tonal" id="cancel">Отмена</button>
+          </dialog>
+          </main>
+          <script>
+          const $=id=>document.getElementById(id);
+          const svg=b=>`<svg width="36" height="24" viewBox="0 0 36 24" aria-hidden="true">${b}</svg>`;
+          const rect=(c,y,h,x=0,w=36)=>`<rect x="${x}" y="${y}" width="${w}" height="${h}" fill="${c}"/>`;
+          const R=[
+           ['USA','США',svg(rect('#fff',0,24)+[0,1,2,3,4,5,6].map(i=>rect('#b22234',i*3.7,1.85)).join('')+rect('#3c3b6e',0,13,0,16))],
+           ['Belarus','Беларусь',svg(rect('#c8313e',0,16)+rect('#4aa657',16,8)+rect('#fff',0,24,0,5)+'<path d="M2.5 1l2 3-2 3-2-3zm0 8l2 3-2 3-2-3zm0 8l2 3-2 3-2-3z" fill="#c8313e"/>')],
+           ['Germany','Германия',svg(rect('#000',0,8)+rect('#d00',8,8)+rect('#ffce00',16,8))],
+           ['India','Индия',svg(rect('#f93',0,8)+rect('#fff',8,8)+rect('#138808',16,8)+'<circle cx="18" cy="12" r="3" fill="none" stroke="#008" stroke-width="1"/>')],
+           ['Switzerland','Швейцария',svg(rect('#d52b1e',0,24)+rect('#fff',5,14,16,4)+rect('#fff',10,4,11,14))]
+          ];
+          const get=k=>{try{return localStorage.getItem(k)}catch(e){return null}};
+          const put=(k,v)=>{try{localStorage.setItem(k,v)}catch(e){}};
+          let cfg={};try{cfg=JSON.parse(get('cfg'))||{}}catch(e){}
+          let current=get('sel')||'Germany',on=false,editing='',note='';
+          const pencil='<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" style="border-radius:0"><path d="M4 20l1-5L16 4l4 4L9 19z"/></svg>';
+          const nameRu=n=>(R.find(r=>r[0]===n)||[n,n])[1];
+          function edit(n){
+           editing=n;const c=cfg[n]||{};
+           $('dtitle').textContent=nameRu(n);
+           $('host').value=c.host||'';$('port').value=c.port||8388;$('pass').value=c.pass||'';
+           $('dlg').showModal();
+          }
+          function connect(){
+           const c=cfg[current];
+           if(!c)return edit(current);
+           const host=c.host.includes(':')?`[${c.host}]`:c.host;
+           note='';
+           Kometa.connect(current,`${host}:${c.port}`,c.pass);
+          }
+          function refresh(){
+           const s=JSON.parse(Kometa.state());
+           on=!!s.on;
+           if(on&&s.region){current=s.region}
+           $('status').textContent=note||(on?`${nameRu(current)}: ${s.status}`:s.status);
+           $('power').classList.toggle('on',on);
+           R.forEach(([n])=>$('r-'+n).classList.toggle('sel',n===current));
+          }
+          R.forEach(([n,ru,flag])=>{
+           const b=document.createElement('div');
+           b.className='region';b.id='r-'+n;b.setAttribute('role','button');b.tabIndex=0;
+           b.innerHTML=`${flag}<span>${ru}</span><small id="p-${n}"></small><button class="edit" id="e-${n}" aria-label="Настроить сервер">${pencil}</button>`;
+           b.onclick=()=>{current=n;put('sel',n);note='';if(!cfg[n])edit(n);else if(on)connect();refresh()};
+           $('list').append(b);
+           $('e-'+n).onclick=e=>{e.stopPropagation();edit(n)};
+          });
+          $('save').onclick=()=>{
+           const host=$('host').value.trim(),port=Number($('port').value),pass=$('pass').value;
+           if(!host||!pass||!(port>0&&port<65536)){$('dtitle').textContent='Заполните все поля';return}
+           cfg[editing]={host,port,pass};put('cfg',JSON.stringify(cfg));$('dlg').close();
+           current=editing;put('sel',current);if(on)connect();refresh();
+          };
+          $('cancel').onclick=()=>$('dlg').close();
+          $('power').onclick=()=>{if(on){note='';Kometa.disconnect()}else connect()};
+          $('ping').onclick=()=>R.forEach(([n])=>{
+           const c=cfg[n];$('p-'+n).textContent=c?'…':'не настроен';
+           if(c)Kometa.ping(n,c.host,c.port);
+          });
+          function pinged(n,ms){$('p-'+n).textContent=ms<0?'нет ответа':ms+' мс'}
+          $('theme').onclick=()=>put('theme',document.body.classList.toggle('dark')?'dark':'light');
+          if((get('theme')||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light'))==='dark')document.body.classList.add('dark');
+          refresh();setInterval(refresh,700);
+          </script>
+          </body>
+          </html>
+          KOMETA_EOF
+
+      - name: VPN-ядро shadowsocks
+        run: |
+          set -euo pipefail
+          FILE=shadowsocks-v1.24.0.aarch64-linux-android.tar.xz
+          curl -fsSL --retry 3 -O "https://github.com/shadowsocks/shadowsocks-rust/releases/download/v1.24.0/$FILE"
+          echo "7cbbea91a4a411506ae0afa9d620d98c00e63b5e291203ce9ec3c271e6d7453d  $FILE" | sha256sum -c -
+          mkdir -p core app/src/main/jniLibs/arm64-v8a
+          tar -xJf "$FILE" -C core sslocal
+          cp core/sslocal app/src/main/jniLibs/arm64-v8a/libsslocal.so
+
+      - name: Туннель hev-socks5-tunnel
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch 2.9.3 --recursive --shallow-submodules https://github.com/heiher/hev-socks5-tunnel native/jni
+          "$ANDROID_NDK_HOME/ndk-build" -C native -j"$(nproc)" APP_ABI=arm64-v8a APP_SUPPORT_FLEXIBLE_PAGE_SIZES=true
+          cp native/libs/arm64-v8a/libhev-socks5-tunnel.so app/src/main/jniLibs/arm64-v8a/
+
+      - name: Сборка APK
+        run: |
+          set -euo pipefail
+          gradle --no-daemon :app:assembleDebug
+          cp app/build/outputs/apk/debug/app-debug.apk KometaVPN.apk
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: KometaVPN
+          path: KometaVPN.apk
+          if-no-files-found: error
